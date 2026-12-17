@@ -11,7 +11,7 @@ describe('install-extension argument parsing', () => {
     const opts = parseInstallArgs([]);
     expect(opts.editor).toBe('all');
     expect(opts.dryRun).toBe(false);
-    expect(opts.url).toContain('airewards-vscode-0.1.0.vsix');
+    expect(opts.url).toContain('airewards-vscode-0.1.5.vsix');
     expect(opts.apiKey).toBeUndefined();
   });
 

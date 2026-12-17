@@ -26,6 +26,7 @@ import { saveApiKey } from './config.js';
 import { installExtensionCommand } from './install-extension.js';
 import { runCommand } from './run.js';
 import { setupCommand } from './setup.js';
+import { checkForCliUpdate, readUpdateState, setCliUpdateChecksEnabled } from './update-check.js';
 
 const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
 
@@ -41,6 +42,7 @@ const USAGE = `airewards ${version} — earn while your AI agent thinks.
 
 Usage:
   airewards set-api-key <key>            Save or update your developer API key
+  airewards update [--enable|--disable]  Check for or opt out of CLI update notices
   airewards install-extension [options]  Install extension into VS Code, Cursor, Windsurf
   airewards run <command> [args…]        Run <command> through the proxy
   airewards setup [options]              Alias your AI agents through the proxy
@@ -79,7 +81,28 @@ Settings). Without one the proxy still relays your command untouched.
 
 const [command, ...rest] = process.argv.slice(2);
 
+// Keep update notices out of the wrapped AI process and its terminal stream.
+if (command !== 'run' && command !== '--version' && command !== '-v') {
+  if (command === 'update' && rest[0] === '--disable') {
+    setCliUpdateChecksEnabled(false);
+    process.stdout.write(
+      'AIRewards CLI update checks disabled. Run `airewards update --enable` to re-enable.\n',
+    );
+  } else if (command === 'update' && rest[0] === '--enable') {
+    setCliUpdateChecksEnabled(true);
+    process.stdout.write('AIRewards CLI update checks enabled.\n');
+  } else {
+    await checkForCliUpdate(version, {
+      manual: command === 'update',
+      state: readUpdateState(),
+      output: (message) => process.stderr.write(message),
+    });
+  }
+}
+
 switch (command) {
+  case 'update':
+    break;
   case 'set-api-key':
   case 'update-api-key':
   case 'set-key': {

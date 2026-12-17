@@ -15,10 +15,10 @@ import { DEFAULT_BASE_URL, loadConfig, saveApiKey } from './config.js';
 import { findExecutable } from './path.js';
 
 export const DEFAULT_VSIX_URL =
-  process.env.AIREWARDS_VSIX_URL ?? `${DEFAULT_BASE_URL}/downloads/airewards-vscode-0.1.0.vsix`;
+  process.env.AIREWARDS_VSIX_URL ?? `${DEFAULT_BASE_URL}/downloads/airewards-vscode-0.1.5.vsix`;
 
 export const FALLBACK_VSIX_URL =
-  'https://raw.githubusercontent.com/airewards/airewards/master/apps/web/public/downloads/airewards-vscode-0.1.0.vsix';
+  'https://raw.githubusercontent.com/airewards/airewards/master/apps/web/public/downloads/airewards-vscode-0.1.5.vsix';
 
 const MIN_VSIX_BYTES = 4096;
 
@@ -267,7 +267,7 @@ export async function acquireVsix(opts: InstallOptions): Promise<string> {
     join(currentDir, '..', 'assets', 'airewards-vscode.vsix'),
     join(currentDir, 'assets', 'airewards-vscode.vsix'),
     // Check repository workspace location when running in dev/monorepo
-    join(currentDir, '..', '..', 'web', 'public', 'downloads', 'airewards-vscode-0.1.0.vsix'),
+    join(currentDir, '..', '..', 'web', 'public', 'downloads', 'airewards-vscode-0.1.5.vsix'),
     join(
       currentDir,
       '..',
@@ -277,7 +277,7 @@ export async function acquireVsix(opts: InstallOptions): Promise<string> {
       'web',
       'public',
       'downloads',
-      'airewards-vscode-0.1.0.vsix',
+      'airewards-vscode-0.1.5.vsix',
     ),
   ];
 

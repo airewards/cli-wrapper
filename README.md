@@ -65,6 +65,12 @@ alias cline="airewards run cline"
 
 Open a new terminal and keep using your agents exactly as before.
 
+The CLI checks npm for a newer version at most once per day and silently installs
+it outside `airewards run`, then prints a one-line notice. Failed/offline updates
+leave the installed version usable. Use
+`airewards update --disable` to opt out, `airewards update --enable` to opt back
+in, or `airewards update` to check manually. Checks fail silently when offline.
+
 Get a developer API key from the AIRewards dashboard under
 **Profile → Developer Settings**.
 
