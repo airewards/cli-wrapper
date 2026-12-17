@@ -4,6 +4,30 @@ Universal terminal proxy for CLI AI agents. Wrap any agent — `claude`, `cline`
 `aider`, anything — and earn AIRewards credit for the time it spends thinking,
 in **any** terminal: iTerm2, Terminal.app, tmux, an IDE's integrated shell, ssh.
 
+## Earn with AIRewards
+
+AIRewards shows one clearly labelled sponsored message in AI and coding tools.
+Earner revenue share is **70% during the limited-time offer** and **50% at the
+standard rate**. Earnings are capped at **$2 per day** and **$10 per week**;
+the minimum withdrawal is **$10**. Learn more at
+[www.airewards.tech](https://www.airewards.tech).
+
+Install the VS Code, Cursor, or Windsurf extension with:
+
+```sh
+npx -y @airewards/cli-wrapper install-extension
+```
+
+Referral rewards are separate from ad earnings:
+
+- A referred user's approved withdrawals earn 5%, up to **$10 cumulatively per
+  referred user**.
+- A referred advertiser's approved manual or verified credited NOWPayments
+  deposits earn 5%, up to **$50 cumulatively per referred advertiser** across
+  both deposit methods. The bonus remains pending and unlocks proportionally as
+  the advertiser spends on ads.
+- Impressions never generate referral bonuses.
+
 Unlike an editor extension, this hooks the *process*, not the editor, so it
 needs no host integration and no terminal cooperation. It runs the agent on a
 pseudo-terminal, which is what lets it keep the agent's terminal intact while
