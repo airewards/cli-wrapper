@@ -917,6 +917,17 @@ export function startReservedRowEarnLoop(
   const rotate = async (): Promise<void> => {
     if (stopped || row.suspended()) return;
 
+    // The serve lease ends at this interval. Remove the old line before asking
+    // for another placement so a different surface's turn cannot overlap it.
+    if (ad !== undefined) {
+      ad = undefined;
+      credited = false;
+      clearTimeout(dwellTimer);
+      dwellTimer = undefined;
+      const cleared = row.clear();
+      if (cleared.length > 0) process.stdout.write(cleared);
+    }
+
     let next: Ad | null;
     try {
       next = await client.fetchCurrentAd(abort.signal);

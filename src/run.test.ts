@@ -77,4 +77,29 @@ describe('reserved terminal retry', () => {
     expect(client.fetchCurrentAd).not.toHaveBeenCalled();
     await session.stop();
   });
+
+  it('clears an expired ad before retrying when another surface owns the next turn', async () => {
+    vi.useFakeTimers();
+    const output: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      output.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    const client = {
+      getRuntimeTimingConfig: () => timingConfig,
+      refreshRuntimeTimingConfig: vi.fn().mockResolvedValue(timingConfig),
+      fetchCurrentAd: vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(null),
+      recordImpression: vi.fn().mockResolvedValue(undefined),
+    } as unknown as AdClient;
+    const row = createReservedRow(80, 24);
+    const session = startReservedRowEarnLoop(row, { ad, client });
+    output.push(session.paint());
+
+    await vi.advanceTimersByTimeAsync(timingConfig.rotationIntervalMs);
+
+    expect(output.join('')).toContain(ad.text);
+    expect(output.at(-1)).toContain('\u001b[24;1H\u001b[K');
+    expect(session.paint()).toBe('');
+    await session.stop();
+  });
 });

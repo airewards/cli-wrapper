@@ -133,6 +133,8 @@ export interface ReservedRow {
    * child is inside a synchronized screen update.
    */
   paint(ad: Ad): string;
+  /** Erase the reserved row and invalidate any dwell tied to its previous ad. */
+  clear(): string;
   /** Adopt a new window size and return the fence for it. */
   resize(columns: number, rows: number): string;
   /** True while painting is deferred until a synchronized screen update commits. */
@@ -262,6 +264,15 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
       // it replaces would otherwise leave the old line's tail on the row, and
       // erasing first would show the row empty for one frame.
       return `${SAVE_CURSOR}${toReservedRow()}${sponsoredLine(ad, undefined, width)}${ERASE_TO_EOL}${RESTORE_CURSOR}`;
+    },
+
+    clear(): string {
+      generation += 1;
+      if (synchronizedUpdate) {
+        repaintNeeded = true;
+        return '';
+      }
+      return `${SAVE_CURSOR}${toReservedRow()}${ERASE_TO_EOL}${RESTORE_CURSOR}`;
     },
 
     resize(nextColumns: number, nextRows: number): string {
