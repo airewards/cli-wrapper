@@ -25,6 +25,8 @@ const RESTORE_CURSOR = `${ESC}8`;
 const ERASE_TO_EOL = `${ESC}[K`;
 const ALT_SCREEN_ON = `${ESC}[?1049h`;
 const ALT_SCREEN_OFF = `${ESC}[?1049l`;
+const SYNC_UPDATE_ON = `${ESC}[?2026h`;
+const SYNC_UPDATE_OFF = `${ESC}[?2026l`;
 
 const AD: Ad = {
   adId: 'ad_1',
@@ -181,6 +183,77 @@ describe('alternate screen handling', () => {
     // The agent still needs its alternate screen; the fence is appended,
     // not replacing the child's own bytes.
     expect(row().transform(ALT_SCREEN_ON)).toContain(ALT_SCREEN_ON);
+  });
+});
+
+describe('synchronized TUI frames', () => {
+  it('repaints Codex after its synchronized full-screen redraw commits', () => {
+    const reserved = row();
+    const frame = reserved.transform(
+      `${SYNC_UPDATE_ON}${ALT_SCREEN_ON}${ESC}[1;1H${ESC}[J${ESC}[23;1HWorking`,
+    );
+
+    expect(frame).toContain(ALT_SCREEN_ON);
+    expect(reserved.suspended()).toBe(true);
+    expect(reserved.needsRepaint()).toBe(false);
+    expect(reserved.paint(AD)).toBe('');
+
+    const commit = reserved.transform(`${SYNC_UPDATE_OFF}`);
+    expect(reserved.suspended()).toBe(false);
+    expect(reserved.needsRepaint()).toBe(true);
+    const paint = reserved.paint(AD);
+    expect(commit + paint).toContain(AD.text);
+    expect((commit + paint).indexOf(AD.text)).toBeGreaterThan(
+      (commit + paint).indexOf(SYNC_UPDATE_OFF),
+    );
+  });
+
+  it('does not release a nested Codex update until synchronized mode turns off', () => {
+    const reserved = row();
+    reserved.transform(SYNC_UPDATE_ON);
+    reserved.transform(SYNC_UPDATE_ON);
+    reserved.transform(`${ESC}[2J`);
+
+    expect(reserved.suspended()).toBe(true);
+    expect(reserved.needsRepaint()).toBe(false);
+    reserved.transform(SYNC_UPDATE_OFF);
+    expect(reserved.suspended()).toBe(false);
+    expect(reserved.needsRepaint()).toBe(true);
+  });
+
+  it('defers a resized row paint until the current frame commits', () => {
+    const reserved = row();
+    reserved.transform(SYNC_UPDATE_ON);
+    expect(reserved.resize(COLUMNS, 40)).toContain(`${ESC}[1;39r`);
+    expect(reserved.paint(AD)).toBe('');
+    expect(reserved.needsRepaint()).toBe(false);
+
+    reserved.transform(SYNC_UPDATE_OFF);
+    expect(reserved.needsRepaint()).toBe(true);
+    expect(reserved.paint(AD)).toContain(`${ESC}[40;1H`);
+  });
+
+  it('ends an unfinished synchronized update before clearing the row on exit', () => {
+    const reserved = row();
+    reserved.transform(SYNC_UPDATE_ON);
+
+    const cleanup = reserved.flush();
+    expect(cleanup.startsWith(SYNC_UPDATE_OFF)).toBe(true);
+    expect(cleanup).toContain(ERASE_TO_EOL);
+    expect(cleanup.endsWith(`${ESC}[r`)).toBe(true);
+    expect(reserved.suspended()).toBe(false);
+  });
+});
+
+describe('Antigravity CLI frame regression', () => {
+  it('keeps the reserved ad after an alternate-screen clear without synchronized updates', () => {
+    const reserved = row();
+    const output = reserved.transform(`${ALT_SCREEN_ON}${ESC}[H${ESC}[2JWelcome to agy`);
+
+    expect(output).toContain(ALT_SCREEN_ON);
+    expect(reserved.suspended()).toBe(false);
+    expect(reserved.needsRepaint()).toBe(true);
+    expect(reserved.paint(AD)).toContain(AD.text);
   });
 });
 

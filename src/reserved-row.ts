@@ -32,23 +32,18 @@
  *   exactly where it left it afterwards. Nothing about our write is visible to
  *   the child, and nothing about the child's frame is disturbed by it.
  *
- * ## The alternate screen valve
+ * ## Alternate screens and synchronized frames
  *
- * All four pieces assume the primary screen buffer. The moment the child swaps
- * in the alternate one (`CSI ? 1049 h` — `vim`, `nano`, `less`, a full-screen
- * diff viewer), that assumption is gone: the alternate buffer is a different
- * screen with its own margins, and the row we reserved does not exist on it in
- * any sense we can reason about. Painting there writes into an editor's own
- * canvas.
+ * Alternate screen buffers (`CSI ? 1049 h`) have their own scrolling region,
+ * so every buffer switch moves the dwell epoch and reissues the fence. The
+ * reserved physical row is still available on that buffer.
  *
- * So the valve is unconditional: on `?1049h` painting stops, and it does not
- * resume until `?1049l`. On the way back the fence is re-issued, because a
- * terminal that saved margins on the way in has restored the child's, not ours,
- * and because a child that set its own inside the alternate buffer left them
- * behind. Earning stops with the painting — an ad nobody can see is not an
- * impression, which is why {@link ReservedRow.epoch} exists rather than a plain
- * boolean: it lets the earn loop tell "the row has been ours all along" from
- * "the row was taken and given back while I was waiting".
+ * Codex and other TUIs may wrap a full redraw in synchronized-update mode
+ * (`CSI ? 2026 h` … `CSI ? 2026 l`). Painting while that frame is open can put
+ * the ad before later writes in the same frame. We defer the repaint until the
+ * commit sequence, so the ad is the last write in the completed frame. Dwell
+ * is suspended while the frame is open; the timer resumes after its row has
+ * been restored.
  *
  * ## Truncated sequences
  *
@@ -82,6 +77,8 @@ const RESET_SCROLL_REGION = `${ESC}[r`;
 
 /** Private modes that swap in the alternate screen buffer. */
 const ALT_SCREEN_MODES = new Set(['?1049', '?1047', '?47']);
+/** DEC private mode used by Codex and other TUIs to commit complete frames. */
+const SYNCHRONIZED_UPDATE_MODE = '?2026';
 
 /**
  * Parameters DECSTBM can actually carry: digits and semicolons.
@@ -133,12 +130,12 @@ export interface ReservedRow {
   transform(chunk: string): string;
   /**
    * Bytes that paint `ad` on the reserved row, or an empty string while the
-   * child owns the alternate screen buffer.
+   * child is inside a synchronized screen update.
    */
   paint(ad: Ad): string;
   /** Adopt a new window size and return the fence for it. */
   resize(columns: number, rows: number): string;
-  /** True while painting is valved off — the child holds the alternate screen. */
+  /** True while painting is deferred until a synchronized screen update commits. */
   suspended(): boolean;
   /**
    * Counter that changes whenever the reserved row stopped being ours: an
@@ -169,8 +166,10 @@ export interface ReservedRow {
 export function createReservedRow(columns: number, rows: number): ReservedRow {
   let width = columns;
   let height = rows;
-  /** True from `?1049h` until `?1049l`. See "The alternate screen valve". */
+  /** True from `?1049h` until `?1049l`. */
   let altScreen = false;
+  /** True from `?2026h` until the frame is committed with `?2026l`. */
+  let synchronizedUpdate = false;
   /** Bumped whenever the row stopped being continuously ours. */
   let generation = 0;
   /** An incomplete escape sequence from the end of the last chunk. */
@@ -199,7 +198,7 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
       held = truncated;
 
       let out = '';
-      /** Appended after the chunk when the child came back from alt-screen. */
+      /** Appended after the chunk when the child switched screen buffers. */
       let refence = false;
 
       for (const token of tokens) {
@@ -220,6 +219,17 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
         // immediate repaint in the same chunk so the ad never disappears.
         if (token.final === 'J' && token.params !== '1') {
           repaintNeeded = true;
+        }
+
+        if (token.params === SYNCHRONIZED_UPDATE_MODE) {
+          if (token.final === 'h') {
+            synchronizedUpdate = true;
+          } else if (token.final === 'l' && synchronizedUpdate) {
+            synchronizedUpdate = false;
+            // Earlier output in this frame may have cleared our row. Restore it
+            // after the terminal commits the complete frame.
+            repaintNeeded = true;
+          }
         }
 
         out += token.raw;
@@ -246,6 +256,8 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
     },
 
     paint(ad: Ad): string {
+      if (synchronizedUpdate) return '';
+
       // Erase *after* the copy rather than before it: a shorter ad than the one
       // it replaces would otherwise leave the old line's tail on the row, and
       // erasing first would show the row empty for one frame.
@@ -256,6 +268,7 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
       const moved = nextRows !== height;
       width = nextColumns;
       height = nextRows;
+      if (synchronizedUpdate) repaintNeeded = true;
       // A window that changed height moved the reserved row out from under
       // whatever was painted on it: the old row now belongs to the child.
       if (moved) generation += 1;
@@ -263,7 +276,7 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
     },
 
     suspended(): boolean {
-      return false;
+      return synchronizedUpdate;
     },
 
     epoch(): number {
@@ -271,6 +284,7 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
     },
 
     needsRepaint(): boolean {
+      if (synchronizedUpdate) return false;
       if (repaintNeeded) {
         repaintNeeded = false;
         return true;
@@ -283,10 +297,14 @@ export function createReservedRow(columns: number, rows: number): ReservedRow {
       // sequence whose remainder the child will never send now, and passing it
       // on would leave the terminal parsing our cleanup as its parameters.
       held = '';
+      const finishSynchronizedUpdate = synchronizedUpdate
+        ? `${ESC}[${SYNCHRONIZED_UPDATE_MODE}l`
+        : '';
+      synchronizedUpdate = false;
       const clear = `${SAVE_CURSOR}${toReservedRow()}${ERASE_TO_EOL}${RESTORE_CURSOR}`;
       // The region goes back to the full screen last, so the shell that inherits
       // this terminal can scroll all of it.
-      return `${clear}${RESET_SCROLL_REGION}`;
+      return `${finishSynchronizedUpdate}${clear}${RESET_SCROLL_REGION}`;
     },
   };
 }
