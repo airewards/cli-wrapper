@@ -29,6 +29,13 @@ const AD: Ad = {
   text: 'Ship faster with Acme CI',
   url: 'https://acme.test/cli',
   trackingSignature: 'sig_1',
+  timingConfig: {
+    visibilityMs: 5_000,
+    cooldownMs: 20_000,
+    rotationIntervalMs: 60_000,
+    version: 'test',
+    cacheTtlMs: 30_000,
+  },
 };
 
 /** OSC 8 hyperlinks: consumed by the terminal, never displayed. */

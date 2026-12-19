@@ -92,14 +92,14 @@
  * so a dwell is broken only by the row ceasing to be ours — an editor taking the
  * alternate screen buffer, a resize moving the row — which {@link ReservedRow.epoch}
  * reports; one impression is credited per ad that survives it, and the copy is
- * rotated on {@link AD_ROTATION_MS} so there is a fresh signature to earn on.
+ * rotated on the server-configured interval so there is a fresh signature to earn on.
  * On a borrowed status line the child reclaims the row with its next byte of
  * output, so the proof is {@link AdInjector.injectionId} still being current when
  * the timer fires — see "Prompt-triggered ads". A status line the injector
  * rewrites of its own accord carries the ad but starts no dwell of its own.
  *
  * On inherited descriptors the placement is printed as a static banner above the
- * child's first byte of output, and a 5s dwell timer starts with it: if the
+ * child's first byte of output, and the ad-configured dwell starts with it: if the
  * command is still running when it fires, one impression is posted in the
  * background. A command that finishes sooner is never credited — the ad was not
  * visible long enough. That path is reached *with an ad in hand* only when the
@@ -138,8 +138,8 @@
  *   be an ad that cannot be credited. Each submission gets its own.
  * - **A cooldown.** Enter is an ambiguous signal — it also confirms a dialog and
  *   inserts a newline in a multi-line composer — so
- *   {@link PROMPT_AD_COOLDOWN_MS} is what keeps a burst of keystrokes from
- *   becoming a burst of requests.
+ *   the server-configured cooldown keeps a burst of keystrokes from becoming a
+ *   burst of requests.
  * - **Dwell proved against the row, not the clock.** The ad lives on a row the
  *   child owns and reclaims with its next byte of output, which for a fast reply
  *   is well inside the 5s dwell. So the impression is credited only if the
@@ -149,11 +149,12 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { hyperlink } from './ansi.js';
-import { type Ad, AdClient, IMPRESSION_DELAY_MS } from './api.js';
+import { type Ad, AdClient } from './api.js';
 import { enforceNativeHook, usesNativeAdapter } from './claude-native.js';
 import { loadConfig } from './config.js';
 import { type AdInjector, createAdInjector } from './injector.js';
@@ -215,7 +216,6 @@ const IMPRESSION_GRACE_MS = 2_000;
  * unmonetised. Set above the ad's own dwell time so a submission can never
  * displace the ad an earlier one is still earning on.
  */
-const PROMPT_AD_COOLDOWN_MS = 8_000;
 
 /** Carriage return (raw-mode Enter) and line feed, either of which submits. */
 const SUBMIT_KEYS = new Set(['\r', '\n']);
@@ -252,10 +252,8 @@ const RESERVED_ROW_REPAINT_MS = 150;
  * signature is single-use, so the row can be credited exactly once per ad it is
  * given. A rotation is therefore what makes the *next* impression possible, and
  * one is credited per rotation once the ad has held the row for
- * {@link IMPRESSION_DELAY_MS}.
+ * the ad's server-issued timing configuration.
  */
-const AD_ROTATION_MS = 60_000;
-
 const CYAN = '\u001B[36m';
 const RESET = '\u001B[0m';
 
@@ -314,6 +312,10 @@ async function relay(
     const rows = process.stdout.rows ?? DEFAULT_ROWS;
     const columns = process.stdout.columns ?? DEFAULT_COLS;
     const reserving = reservedRowEnabled() && reservedRowViable(rows);
+    // A queued terminal may start with no ad while another surface owns the
+    // user's lease. Keep it in a reserved-row PTY so this process can retry
+    // when its server-configured rotation turn arrives.
+    if (placement.ad === null && !reserving) return runInherited(command, args);
 
     // The row is withheld at the pty, before the child's first `TIOCGWINSZ`:
     // the lie has to be in place from its very first frame, since an agent that
@@ -326,13 +328,16 @@ async function relay(
     if (child !== undefined) {
       const session = reserving
         ? reservedRowSession(placement, columns, rows)
-        : borrowedRowSession(placement, columns);
+        : placement.ad !== null
+          ? borrowedRowSession({ ...placement, ad: placement.ad }, columns)
+          : undefined;
+      if (session === undefined) return runInherited(command, args);
       return pumpPty(child, session);
     }
   }
 
-  if (placement === undefined) return runInherited(command, args);
-  return runBannered(command, args, placement);
+  if (placement === undefined || placement.ad === null) return runInherited(command, args);
+  return runBannered(command, args, { ...placement, ad: placement.ad });
 }
 
 /**
@@ -350,7 +355,7 @@ async function relay(
 async function runBannered(
   command: string,
   args: string[],
-  placement: AdPlacement,
+  placement: ServedAdPlacement,
 ): Promise<number> {
   // Printed before the spawn so it sits above the child's first line of output.
   process.stdout.write(banner(placement.ad));
@@ -464,7 +469,7 @@ interface PtySession {
  * ads that share its row. Used when the window has no row to spare, and for the
  * scrolling agents the injector was built around.
  */
-function borrowedRowSession(placement: AdPlacement, columns: number): PtySession {
+function borrowedRowSession(placement: ServedAdPlacement, columns: number): PtySession {
   const injector = createAdInjector(placement.ad, columns);
   const prompts = startPromptAds(injector, placement.client);
 
@@ -630,8 +635,12 @@ function runInherited(command: string, args: string[]): Promise<number> {
 
 /** An ad to show, paired with the client that can credit its impression. */
 interface AdPlacement {
-  readonly ad: Ad;
+  readonly ad: Ad | null;
   readonly client: AdClient;
+}
+
+interface ServedAdPlacement extends AdPlacement {
+  readonly ad: Ad;
 }
 
 /**
@@ -654,12 +663,13 @@ async function fetchPlacement(): Promise<AdPlacement | undefined> {
 
   if (!eligible || config.apiKey === undefined) return undefined;
 
-  const client = new AdClient(config.baseUrl, config.apiKey);
+  const rotationSessionId = randomUUID().replaceAll('-', '').slice(0, 16);
+  const client = new AdClient(config.baseUrl, config.apiKey, rotationSessionId);
   try {
     const ad = await client.fetchCurrentAd();
-    return ad === null ? undefined : { ad, client };
+    return { ad, client };
   } catch {
-    return undefined;
+    return { ad: null, client };
   }
 }
 
@@ -760,7 +770,7 @@ interface EarnLoop {
  * closes, so it firing *is* the proof that the command was still running — the
  * "5 seconds of visible ad" the impression is paid for.
  */
-function startEarnLoop(placement: AdPlacement): EarnLoop {
+function startEarnLoop(placement: ServedAdPlacement): EarnLoop {
   const { ad, client } = placement;
   const viewedAt = new Date();
   let impression: Promise<void> | undefined;
@@ -768,9 +778,9 @@ function startEarnLoop(placement: AdPlacement): EarnLoop {
 
   const dwellTimer = setTimeout(() => {
     impression = client
-      .recordImpression(ad, viewedAt, IMPRESSION_DELAY_MS, () => active)
+      .recordImpression(ad, viewedAt, ad.timingConfig.visibilityMs, () => active)
       .catch(() => {});
-  }, IMPRESSION_DELAY_MS);
+  }, ad.timingConfig.visibilityMs);
 
   return {
     async finish(): Promise<void> {
@@ -812,14 +822,18 @@ interface ReservedRowEarnLoop {
  *
  * The rotation is what makes a *second* impression possible. A tracking
  * signature is single-use, so the row can be credited once for the copy it is
- * holding; fresh copy every {@link AD_ROTATION_MS} is both a new thing to look
+ * holding; fresh copy on the configured rotation interval is both a new thing to look
  * at and the only way the session goes on earning.
  */
-function startReservedRowEarnLoop(row: ReservedRow, placement: AdPlacement): ReservedRowEarnLoop {
+export function startReservedRowEarnLoop(
+  row: ReservedRow,
+  placement: AdPlacement,
+): ReservedRowEarnLoop {
   const { client } = placement;
   /** Bounds every request to the session, so the exit path can drop them all. */
   const abort = new AbortController();
-  let ad = placement.ad;
+  let ad = placement.ad ?? undefined;
+  let activeTimingConfig = client.getRuntimeTimingConfig();
   /** True once `ad` has earned its one impression; reset by a rotation. */
   let credited = false;
   let stopped = false;
@@ -843,7 +857,8 @@ function startReservedRowEarnLoop(row: ReservedRow, placement: AdPlacement): Res
   const MAX_REPAINT_GAP_MS = 500;
 
   const armDwell = (): void => {
-    if (credited || stopped) return;
+    if (ad === undefined || credited || stopped) return;
+    const visibleAd = ad;
     if (dwellTimer !== undefined && dwellEpoch === row.epoch()) return;
 
     clearTimeout(dwellTimer);
@@ -858,14 +873,15 @@ function startReservedRowEarnLoop(row: ReservedRow, placement: AdPlacement): Res
       credited = true;
       // Dated backwards from now: the dwell that just elapsed is the window the
       // developer is paid for.
-      const viewedAt = new Date(Date.now() - IMPRESSION_DELAY_MS);
-      const earned = ad;
+      const dwellMs = visibleAd.timingConfig.visibilityMs;
+      const viewedAt = new Date(Date.now() - dwellMs);
+      const earned = visibleAd;
       const earnedEpoch = dwellEpoch;
       pendingImpression = client
         .recordImpression(
           earned,
           viewedAt,
-          IMPRESSION_DELAY_MS,
+          dwellMs,
           () => !stopped && !row.suspended() && row.epoch() === earnedEpoch,
         )
         .catch(() => {
@@ -873,14 +889,14 @@ function startReservedRowEarnLoop(row: ReservedRow, placement: AdPlacement): Res
           // that was refused is still on the row, but its signature is spent, so
           // only a rotation can earn again — which is exactly what happens next.
         });
-    }, IMPRESSION_DELAY_MS);
+    }, ad.timingConfig.visibilityMs);
     // Unreferenced so a pending dwell is never the reason the process is still
     // alive; the child's exit is what ends the session.
     dwellTimer.unref();
   };
 
   const paint = (): string => {
-    if (stopped) return '';
+    if (stopped || ad === undefined) return '';
     const bytes = row.paint(ad);
     // Empty means the valve is shut — the child holds the alternate screen — and
     // an ad nobody can see must not be accruing a dwell.
@@ -910,14 +926,44 @@ function startReservedRowEarnLoop(row: ReservedRow, placement: AdPlacement): Res
     if (next === null || stopped) return;
 
     ad = next;
+    activeTimingConfig = next.timingConfig;
     credited = false;
     clearTimeout(dwellTimer);
     dwellTimer = undefined;
     process.stdout.write(paint());
   };
 
-  const rotateTimer = setInterval(() => void rotate(), AD_ROTATION_MS);
-  rotateTimer.unref();
+  let rotateTimer: NodeJS.Timeout | undefined;
+  const scheduleRotation = (): void => {
+    if (stopped) return;
+    const rotationIntervalMs = activeTimingConfig?.rotationIntervalMs;
+    if (rotationIntervalMs === undefined) return;
+    rotateTimer = setTimeout(() => {
+      void rotate().finally(scheduleRotation);
+    }, rotationIntervalMs);
+    rotateTimer.unref();
+  };
+
+  let timingRefreshTimer: NodeJS.Timeout | undefined;
+  const scheduleTimingRefresh = (): void => {
+    const cacheTtlMs = activeTimingConfig?.cacheTtlMs;
+    if (stopped || cacheTtlMs === undefined) return;
+    timingRefreshTimer = setTimeout(() => {
+      void client.refreshRuntimeTimingConfig(abort.signal).then((updated) => {
+        if (!updated || stopped) return;
+        const changed = updated.version !== activeTimingConfig?.version;
+        activeTimingConfig = updated;
+        if (changed && rotateTimer !== undefined) {
+          clearTimeout(rotateTimer);
+          scheduleRotation();
+        }
+        scheduleTimingRefresh();
+      });
+    }, cacheTtlMs + 1);
+    timingRefreshTimer.unref();
+  };
+  scheduleRotation();
+  scheduleTimingRefresh();
 
   return {
     paint,
@@ -953,7 +999,8 @@ function startReservedRowEarnLoop(row: ReservedRow, placement: AdPlacement): Res
       stopped = true;
       clearTimeout(dwellTimer);
       clearTimeout(repaintTimer);
-      clearInterval(rotateTimer);
+      clearTimeout(rotateTimer);
+      clearTimeout(timingRefreshTimer);
       if (pendingImpression !== undefined) {
         await Promise.race([pendingImpression, delay(IMPRESSION_GRACE_MS)]);
       }
@@ -1026,16 +1073,12 @@ function startPromptAds(injector: AdInjector, client: AdClient): PromptAds {
 
       // Dated backwards from now: the ad went up when the timer was set, and
       // the dwell it just proved is the window the developer is paid for.
-      const viewedAt = new Date(Date.now() - IMPRESSION_DELAY_MS);
+      const dwellMs = ad.timingConfig.visibilityMs;
+      const viewedAt = new Date(Date.now() - dwellMs);
       void client
-        .recordImpression(
-          ad,
-          viewedAt,
-          IMPRESSION_DELAY_MS,
-          () => injector.injectionId() === injectionId,
-        )
+        .recordImpression(ad, viewedAt, dwellMs, () => injector.injectionId() === injectionId)
         .catch(() => {});
-    }, IMPRESSION_DELAY_MS);
+    }, ad.timingConfig.visibilityMs);
 
     // Unreferenced so a pending dwell is never the reason the process is still
     // alive; the child's exit is what ends the session.
@@ -1046,7 +1089,8 @@ function startPromptAds(injector: AdInjector, client: AdClient): PromptAds {
   return {
     onSubmit(): void {
       const now = Date.now();
-      if (stopped || fetching || now - lastAt < PROMPT_AD_COOLDOWN_MS) return;
+      const cooldownMs = client.getRuntimeTimingConfig()?.cooldownMs;
+      if (stopped || fetching || cooldownMs === undefined || now - lastAt < cooldownMs) return;
 
       lastAt = now;
       fetching = true;
@@ -1086,7 +1130,7 @@ function childEnv(): NodeJS.ProcessEnv {
  * than firing on every line of a pasted file.
  *
  * A false positive costs a wasted fetch (bounded by
- * {@link PROMPT_AD_COOLDOWN_MS}) and, at worst, a sponsored line on a row the
+ * server-configured cooldown) and, at worst, a sponsored line on a row the
  * child immediately repaints — which is exactly what the injector's design
  * already assumes.
  */

@@ -33,6 +33,13 @@ const AD: Ad = {
   text: 'Ship faster with Acme CI',
   url: 'https://acme.test/cli',
   trackingSignature: 'sig_1',
+  timingConfig: {
+    visibilityMs: 5_000,
+    cooldownMs: 20_000,
+    rotationIntervalMs: 60_000,
+    version: 'test',
+    cacheTtlMs: 30_000,
+  },
 };
 
 /** A 24-row window, so the fence is `1;23` and the ad row is 24. */

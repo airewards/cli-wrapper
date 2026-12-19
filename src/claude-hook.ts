@@ -76,23 +76,13 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hyperlink, sanitizeAdText, sanitizeAdUrl } from './ansi.js';
-import { type Ad, AdClient, IMPRESSION_DELAY_MS } from './api.js';
+import { type Ad, AdClient } from './api.js';
 import {
   chainedStatusLineCommand,
   claudeSettingsPath,
   updateSpinnerVerbs,
 } from './claude-native.js';
 import { AD_CACHE_FILE, CONFIG_DIR, loadConfig } from './config.js';
-
-/**
- * How long a fetched ad is served from cache before a refresh is attempted.
- * Also the effective impression ceiling — one ad earns at most one impression,
- * so rotating on this interval is what bounds the earn rate.
- *
- * Comfortably inside the 5-minute server-side expiry of an ad's tracking
- * signature, so a cached ad is always still creditable when its dwell lands.
- */
-const AD_TTL_MS = 60_000;
 
 /**
  * Most dwell a single tick may contribute. Claude repaints far faster than
@@ -376,7 +366,7 @@ function observeTick(cache: AdCache, now: number): AdCache {
  * double-credited.
  */
 async function earn(client: AdClient, cache: AdCache): Promise<void> {
-  if (cache.impressionRecorded || cache.renderedMs < IMPRESSION_DELAY_MS) return;
+  if (cache.impressionRecorded || cache.renderedMs < cache.ad.timingConfig.visibilityMs) return;
 
   const durationMs = Math.round(cache.renderedMs);
   const viewedAt = new Date(Date.now() - durationMs);
@@ -403,7 +393,7 @@ async function earn(client: AdClient, cache: AdCache): Promise<void> {
  * surfaces change together.
  */
 async function rotate(client: AdClient, cache: AdCache, now: number): Promise<void> {
-  if (now - cache.fetchedAt < AD_TTL_MS) return;
+  if (now - cache.fetchedAt < cache.ad.timingConfig.rotationIntervalMs) return;
 
   const ad = await fetchAd(client);
   // Nothing to rotate to — keep serving the current ad rather than blanking the
@@ -486,14 +476,32 @@ function parseAd(value: unknown): Ad | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const record = value as Record<string, unknown>;
 
-  const { adId, text, url, trackingSignature } = record;
+  const { adId, text, url, trackingSignature, timingConfig } = record;
   if (typeof adId !== 'string' || typeof text !== 'string') return undefined;
   if (typeof url !== 'string' || typeof trackingSignature !== 'string') return undefined;
+  if (!isRuntimeTimingConfig(timingConfig)) return undefined;
 
   const safeText = sanitizeAdText(text);
   if (safeText.length === 0) return undefined;
 
-  return { adId, text: safeText, url: sanitizeAdUrl(url), trackingSignature };
+  return { adId, text: safeText, url: sanitizeAdUrl(url), trackingSignature, timingConfig };
+}
+
+function isRuntimeTimingConfig(value: unknown): value is Ad['timingConfig'] {
+  if (typeof value !== 'object' || value === null) return false;
+  const config = value as Partial<Ad['timingConfig']>;
+  return (
+    Number.isInteger(config.visibilityMs) &&
+    (config.visibilityMs ?? 0) > 0 &&
+    Number.isInteger(config.cooldownMs) &&
+    (config.cooldownMs ?? 0) > 0 &&
+    Number.isInteger(config.rotationIntervalMs) &&
+    (config.rotationIntervalMs ?? 0) > 0 &&
+    typeof config.version === 'string' &&
+    config.version.length > 0 &&
+    Number.isInteger(config.cacheTtlMs) &&
+    (config.cacheTtlMs ?? 0) > 0
+  );
 }
 
 function finiteNumber(value: unknown): number | undefined {

@@ -14,10 +14,16 @@ import { sanitizeAdText, sanitizeAdUrl } from './ansi.js';
 export const PLATFORM = 'cli';
 
 /**
- * Minimum dwell time before an impression counts. Must be >= the backend's
- * `duration_ms` minimum (5s) or the payload is rejected with a 400.
+ * Server-issued timing values. Terminal clients do not assume timing defaults;
+ * they wait for a valid config before displaying or qualifying an ad.
  */
-export const IMPRESSION_DELAY_MS = 5_000;
+export interface RuntimeTimingConfig {
+  readonly visibilityMs: number;
+  readonly cooldownMs: number;
+  readonly rotationIntervalMs: number;
+  readonly version: string;
+  readonly cacheTtlMs: number;
+}
 
 /** Requests are abandoned past this; an unreachable API degrades to "no ad". */
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -41,6 +47,7 @@ export interface Ad {
    * impression creditable. It expires server-side after 5 minutes.
    */
   readonly trackingSignature: string;
+  readonly timingConfig: RuntimeTimingConfig;
 }
 
 interface SuccessEnvelope<T> {
@@ -53,13 +60,27 @@ interface WireAd {
   text: string;
   url: string;
   tracking_signature: string;
+  timing_config?: RuntimeTimingConfig;
 }
 
 export class AdClient {
+  private timingConfig: RuntimeTimingConfig | undefined;
+  private timingConfigExpiresAt = 0;
+
   constructor(
     private readonly baseUrl: string,
     private readonly apiKey: string,
+    private readonly rotationSessionId?: string,
   ) {}
+
+  getRuntimeTimingConfig(): RuntimeTimingConfig | undefined {
+    return this.timingConfig;
+  }
+
+  async refreshRuntimeTimingConfig(signal?: AbortSignal): Promise<RuntimeTimingConfig | undefined> {
+    await this.refreshTimingConfig(signal);
+    return this.timingConfig;
+  }
 
   /**
    * Fetch the ad currently eligible for the `cli` platform. Returns null when
@@ -77,15 +98,27 @@ export class AdClient {
    * delay the developer's shell long after their command finished.
    */
   async fetchCurrentAd(signal?: AbortSignal): Promise<Ad | null> {
+    await this.refreshTimingConfig(signal);
     const response = await this.request(
       'GET',
       `/v1/ads/current?platform=${PLATFORM}`,
       undefined,
       signal,
+      true,
     );
     if (!response.ok) return null;
 
     const body = (await response.json()) as SuccessEnvelope<WireAd>;
+    if (
+      isRuntimeTimingConfig(body.data.timing_config) &&
+      (Date.now() >= this.timingConfigExpiresAt ||
+        body.data.timing_config.version !== this.timingConfig?.version)
+    ) {
+      this.timingConfig = body.data.timing_config;
+      this.timingConfigExpiresAt = Date.now() + body.data.timing_config.cacheTtlMs;
+    }
+    const timingConfig = this.timingConfig;
+    if (!timingConfig) return null;
     const text = sanitizeAdText(body.data.text);
     // Copy that was nothing but control characters leaves us with a sponsored
     // line that says nothing. Treat it as "no ad" rather than print an empty
@@ -98,7 +131,22 @@ export class AdClient {
       text,
       url: sanitizeAdUrl(body.data.url),
       trackingSignature: body.data.tracking_signature,
+      timingConfig,
     };
+  }
+
+  private async refreshTimingConfig(signal?: AbortSignal): Promise<void> {
+    if (Date.now() < this.timingConfigExpiresAt) return;
+    try {
+      const response = await this.request('GET', '/v1/user/runtime-config', undefined, signal);
+      if (!response.ok) return;
+      const body = (await response.json()) as SuccessEnvelope<RuntimeTimingConfig>;
+      if (!isRuntimeTimingConfig(body.data)) return;
+      this.timingConfig = body.data;
+      this.timingConfigExpiresAt = Date.now() + body.data.cacheTtlMs;
+    } catch {
+      // Keep the last valid configuration; with none, ads remain hidden.
+    }
   }
 
   /** Record one impression for `ad`, crediting the developer's wallet. */
@@ -193,6 +241,7 @@ export class AdClient {
     path: string,
     body?: unknown,
     signal?: AbortSignal,
+    includeSessionId = false,
   ): Promise<Response> {
     const controller = new AbortController();
     const abort = (): void => controller.abort();
@@ -205,6 +254,9 @@ export class AdClient {
       method,
       headers: {
         Authorization: `Bearer ${this.apiKey}`,
+        ...(includeSessionId && this.rotationSessionId !== undefined
+          ? { 'x-airewards-session-id': this.rotationSessionId }
+          : {}),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -214,6 +266,23 @@ export class AdClient {
       signal?.removeEventListener('abort', abort);
     });
   }
+}
+
+function isRuntimeTimingConfig(value: unknown): value is RuntimeTimingConfig {
+  if (typeof value !== 'object' || value === null) return false;
+  const config = value as Partial<RuntimeTimingConfig>;
+  return (
+    Number.isInteger(config.visibilityMs) &&
+    (config.visibilityMs ?? 0) > 0 &&
+    Number.isInteger(config.cooldownMs) &&
+    (config.cooldownMs ?? 0) > 0 &&
+    Number.isInteger(config.rotationIntervalMs) &&
+    (config.rotationIntervalMs ?? 0) > 0 &&
+    typeof config.version === 'string' &&
+    config.version.length > 0 &&
+    Number.isInteger(config.cacheTtlMs) &&
+    (config.cacheTtlMs ?? 0) > 0
+  );
 }
 
 /**
